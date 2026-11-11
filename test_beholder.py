@@ -57,6 +57,7 @@ import requests # for !rumor
 QUERY_TIMEOUT = 5  # Timeout for queries in seconds
 MAX_VARIANT_CHOICES = 10  # Maximum random variant choices
 LOG_CHECK_INTERVAL = 3  # How often to check log files (seconds)
+LOG_BURST_BYTES = 16384  # More unread log than this in one poll means the file was replaced, so don't announce it
 FILE_MONITOR_INTERVAL = 1  # How often to check for file changes (seconds)
 MAX_QUERIES = 100  # Maximum concurrent queries to prevent memory leaks
 MAX_TELLBUF_MESSAGES = 1000  # Maximum total tell messages stored
@@ -1010,6 +1011,7 @@ class DeathBotProtocol(irc.IRCClient):
             self.logs[livelog] = (self.livelogReport, variant, delim, "")
 
         self.logs_seek = {}
+        self.logs_err = {}
         self.looping_calls = {}
 
     def _initializeGameTracking(self):
@@ -1320,9 +1322,12 @@ class DeathBotProtocol(irc.IRCClient):
 
         # seek to end of livelogs
         for filepath in self.livelogs:
-            with filepath.open("r") as handle:
-                handle.seek(0, 2)
-                self.logs_seek[filepath] = handle.tell()
+            try:
+                with filepath.open("r") as handle:
+                    handle.seek(0, 2)
+                    self.logs_seek[filepath] = handle.tell()
+            except FileNotFoundError:
+                self.logs_seek[filepath] = 0
 
     def _populateHistoricalData(self):
         """Read xlogfiles to populate historical game data"""
@@ -1334,19 +1339,8 @@ class DeathBotProtocol(irc.IRCClient):
 
         # sequentially read xlogfiles from beginning to pre-populate lastgame data.
         for filepath in self.xlogfiles:
-            with filepath.open("r") as handle:
-                for line in handle:
-                    delim = self.logs[filepath][2]
-                    game = parse_xlogfile_line(line, delim)
-                    game["variant"] = self.logs[filepath][1]
-                    if game["variant"] == "fh":
-                        game["dumplog"] = fixdump(game["dumplog"])
-                    if game["variant"] == "nh4":
-                        game["dumplog"] = fixdump(game["dumplog"])
-                    game["dumpfmt"] = self.logs[filepath][3]
-                    for line in self.logs[filepath][0](game,False):
-                        pass
-                self.logs_seek[filepath] = handle.tell()
+            self.logs_seek[filepath] = 0
+            self.logReport(filepath, announce=False)
 
     def _startMonitoringTasks(self):
         """Start periodic monitoring tasks"""
@@ -3052,28 +3046,85 @@ class DeathBotProtocol(irc.IRCClient):
         if hasattr(self, 'plr_tc') and self.plr_tc is not None:
             self.plr_tc.close()
 
-    def logReport(self, filepath):
-        with filepath.open("r") as handle:
-            handle.seek(self.logs_seek[filepath])
+    def _forgetVariant(self, var):
+        """Drop a variant's game stats when its xlogfile is wiped or rewritten"""
+        self.asc[var] = {}
+        self.allgames[var] = {}
+        if var in self.streakvars:
+            self.curstreak[var] = {}
+            self.longstreak[var] = {}
+        for table in (self.lg, self.la):
+            for key in [k for k in table if k == var or k.startswith(var + ":")]:
+                del table[key]
 
-            for line in handle:
-                delim = self.logs[filepath][2]
-                game = parse_xlogfile_line(line, delim)
-                game["variant"] = self.logs[filepath][1]
-                game["displaystring"] = self.displaystring.get(game["variant"],game["variant"])
-                game["dumpfmt"] = self.logs[filepath][3]
-                for line in self.logs[filepath][0](game):
-                    if not line.startswith(("http://", "https://")):
-                        line = self.displaytag(SERVERTAG) + " " + line
-                    if SLAVE:
-                        for master in MASTERS:
-                            self.msg(master, line)
-                    else:
-                        self.msgLog(CHANNEL, line)
-                    for fwd in self.forwards[game["variant"]]:
-                        self.msg(fwd, line)
+    def _reportLogLine(self, filepath, line, announce):
+        """Report one log line, or only count it in the stats if not announcing"""
+        report, variant, delim, dumpfmt = self.logs[filepath]
+        if not announce and filepath not in self.xlogfiles: return
+        game = parse_xlogfile_line(line, delim)
+        game["variant"] = variant
+        game["displaystring"] = self.displaystring.get(variant, variant)
+        game["dumpfmt"] = dumpfmt
+        if not announce:
+            for text in report(game, False):
+                pass
+            return
+        for text in report(game):
+            if not text.startswith(("http://", "https://")):
+                text = self.displaytag(SERVERTAG) + " " + text
+            if SLAVE:
+                for master in MASTERS:
+                    self.msg(master, text)
+            else:
+                self.msgLog(CHANNEL, text)
+            for fwd in self.forwards[variant]:
+                self.msg(fwd, text)
 
-            self.logs_seek[filepath] = handle.tell()
+    def _pollLog(self, filepath, announce):
+        """Report the complete lines added to a log file since the last poll"""
+        variant = self.logs[filepath][1]
+        isxlog = filepath in self.xlogfiles
+        offset = self.logs_seek.get(filepath, 0)
+        try:
+            handle = filepath.open("r")
+        except FileNotFoundError:
+            if self.logs_err.get(filepath) != "missing":
+                self.logs_err[filepath] = "missing"
+                tlog(f"{filepath.path} is missing, will read it from the start when it returns")
+            if offset and isxlog: self._forgetVariant(variant)
+            self.logs_seek[filepath] = 0
+            return
+        with handle:
+            size = os.fstat(handle.fileno()).st_size
+            if size < offset:
+                tlog(f"{filepath.path} shrank from {offset} to {size} bytes, re-reading without announcing")
+                announce = False
+                offset = 0
+                if isxlog: self._forgetVariant(variant)
+            elif announce and size - offset > LOG_BURST_BYTES:
+                tlog(f"{filepath.path} grew by {size - offset} bytes in one poll, not announcing")
+                announce = False
+            handle.seek(offset)
+            try:
+                for line in handle:
+                    if not line.endswith(b"\n"): break
+                    offset += len(line)
+                    if not line.strip(): continue
+                    try:
+                        self._reportLogLine(filepath, line, announce)
+                    except Exception as e:
+                        tlog(f"Skipping bad line in {filepath.path}: {e!r}: {line[:200]!r}")
+            finally:
+                self.logs_seek[filepath] = offset
+        self.logs_err.pop(filepath, None)
+
+    def logReport(self, filepath, announce=True):
+        try:
+            self._pollLog(filepath, announce)
+        except Exception as e:
+            if self.logs_err.get(filepath) != repr(e):
+                self.logs_err[filepath] = repr(e)
+                tlog(f"Cannot poll {filepath.path}: {e!r}")
 
 class DeathBotFactory(ReconnectingClientFactory):
     def startedConnecting(self, connector):
