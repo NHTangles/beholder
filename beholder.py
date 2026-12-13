@@ -927,10 +927,10 @@ class DeathBotProtocol(irc.IRCClient):
                           "NetHack/NetHack/NetHack-3.7"),
                 "nh500": (["nh500", "500", "500-hdf"],
                           vanilla_roles, vanilla_races,
-                          "NetHack/NetHack/NetHack-5.0.0"),
+                          "NetHack/NetHack/NetHack-5.0"),
                 "nh501": (["nh501", "501", "501-hdf"],
                           vanilla_roles, vanilla_races,
-                          "NetHack/NetHack/NetHack-5.0.1"),
+                          "NetHack/NetHack/NetHack-5.0"),
                 "nh13d": (["nh13d", "13d"],
                           vanilla_roles + ["elf", "fig", "nin"], None,
                           None), # special hardcoded case because it doesn't behave like the rest
